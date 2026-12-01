@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import HeliGame from "@/components/HeliGame";
 import HeliPoseController, { HeliPoseState } from "@/components/HeliPoseController";
 import Link from "next/link";
@@ -45,7 +45,6 @@ export default function HeliRunner() {
   const [volume, setVolume] = useState(0.5);
   const [isMuted, setIsMuted] = useState(false);
   const [randomSeed, setRandomSeed] = useState("");
-  const [playerSnapshot, setPlayerSnapshot] = useState<string>("");
   const [showReportModal, setShowReportModal] = useState<boolean>(false);
   
 
@@ -232,6 +231,22 @@ export default function HeliRunner() {
     }
   }, [isPlaying, isGameActive, isGameOver, timeLeft]);
 
+  const handleScoreUpdate = useCallback((s: number) => {
+    setScore(s);
+    scoreRef.current = s;
+  }, []);
+
+  const handleGameOverRef = useRef(handleGameOver);
+  handleGameOverRef.current = handleGameOver;
+  const stableOnGameOver = useCallback(() => {
+    handleGameOverRef.current();
+  }, []);
+
+  const effectivePoseState = useMemo(
+    () => (isGameActive && !isFrozen ? poseState : { ...poseState, isFlying: false }),
+    [isGameActive, isFrozen, poseState]
+  );
+
   return (
     <main className={`flex min-h-screen flex-col font-sans transition-colors duration-300 ${isLightMode ? 'bg-slate-50 text-slate-900' : 'bg-[#0a0d0c] text-white'}  overflow-hidden relative font-sans`}>
       
@@ -241,20 +256,20 @@ export default function HeliRunner() {
           <div className="flex justify-between items-center w-full max-w-7xl mx-auto">
             
             <div className="flex gap-4 items-center">
-              <div className="bg-[#1c1e1c]/90 backdrop-blur-md px-6 py-4 md:px-8 md:py-5 rounded-3xl border border-white/10 flex flex-col items-center gap-1 shadow-2xl">
+              <div className="bg-[#1c1e1c]/95 px-6 py-4 md:px-8 md:py-5 rounded-3xl border border-white/10 flex flex-col items-center gap-1 shadow-xl">
                 <div className="flex items-center gap-2">
                   <div className="w-3 h-3 rounded-full bg-[#3b82f6] animate-pulse"></div>
                   <span className="text-sm md:text-base font-bold text-gray-400 uppercase tracking-widest">Score</span>
                 </div>
                 <span className="text-4xl md:text-5xl font-black text-white">{score}</span>
               </div>
-              <div className="bg-[#1c1e1c]/90 backdrop-blur-md px-6 py-4 md:px-8 md:py-5 rounded-3xl border border-white/10 flex flex-col items-center gap-1 shadow-2xl">
+              <div className="bg-[#1c1e1c]/95 px-6 py-4 md:px-8 md:py-5 rounded-3xl border border-white/10 flex flex-col items-center gap-1 shadow-xl">
                 <span className="text-sm md:text-base font-bold text-gray-400 uppercase tracking-widest">Waktu</span>
                 <span className="text-4xl md:text-5xl font-black text-white">{Math.floor(timeLeft / 60)}:{(timeLeft % 60).toString().padStart(2, '0')}</span>
               </div>
             </div>
 
-            <div className="bg-[#1c1e1c]/90 backdrop-blur-md px-4 py-2 rounded-full border border-white/5 text-xs text-gray-400 shadow-lg flex items-center gap-4 pointer-events-auto h-[52px]">
+            <div className="bg-[#1c1e1c]/95 px-4 py-2 rounded-full border border-white/10 text-xs text-gray-400 shadow-lg flex items-center gap-4 pointer-events-auto h-[52px]">
               <div className="hidden sm:block">
                 BEST: <span className="font-bold text-white text-sm">{Math.max(leaderboard[0]?.score || 0, score)}</span>
               </div>
@@ -539,15 +554,12 @@ export default function HeliRunner() {
           )}
           <div className="absolute inset-0 w-full h-full">
             <HeliGame
-              poseState={(isGameActive && !isFrozen) ? poseState : { ...poseState, isFlying: false }}
-              onGameOver={handleGameOver}
-              onScoreUpdate={(s) => {
-                setScore(s);
-                scoreRef.current = s;
-              }}
+              poseState={effectivePoseState}
+              onGameOver={stableOnGameOver}
+              onScoreUpdate={handleScoreUpdate}
             />
           </div>
-          <HeliPoseController onPoseState={setPoseState} onSnapshot={setPlayerSnapshot} />
+          <HeliPoseController onPoseState={setPoseState} />
         </>
       )}
       

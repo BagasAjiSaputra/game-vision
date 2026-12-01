@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { getPerfProfile } from "@/lib/perfConfig";
 
 export type BasketPoseState = {
   aimX: number;
@@ -13,10 +14,15 @@ interface BasketPoseControllerProps {
   onSnapshot?: (snapshot: string) => void;
 }
 
-export default function BasketPoseController({ onPoseState, onSnapshot }: BasketPoseControllerProps) {
+function BasketPoseControllerComponent({ onPoseState }: BasketPoseControllerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [isExpanded, setIsExpanded] = useState(false);
+
+  const onPoseStateRef = useRef(onPoseState);
+  useEffect(() => {
+    onPoseStateRef.current = onPoseState;
+  }, [onPoseState]);
   
   const lastEmittedStateRef = useRef<string>("");
   const baselineHipY = useRef<number[]>([]);
@@ -165,14 +171,13 @@ export default function BasketPoseController({ onPoseState, onSnapshot }: Basket
           // to satisfy the BasketGame component's trigger condition.
           const isJumping = isShooting;
 
-          const stateStr = `${aimX.toFixed(2)},${isJumping},${isShooting}`;
+          // Quantize aimX gently (2.5% steps) so micro-jitter does not spam React re-renders;
+          // BasketGame still interpolates aimX smoothly at 60fps.
+          const quantizedAimX = Math.round(aimX * 40) / 40;
+          const stateStr = `${quantizedAimX.toFixed(3)},${isJumping},${isShooting}`;
           if (stateStr !== lastEmittedStateRef.current) {
-             onPoseState({ aimX, isJumping, isShooting });
-             lastEmittedStateRef.current = stateStr;
-          }
-
-          if (onSnapshot && (isShooting || Math.random() < 0.1)) {
-            onSnapshot(canvasElement.toDataURL("image/png"));
+            onPoseStateRef.current({ aimX: quantizedAimX, isJumping, isShooting });
+            lastEmittedStateRef.current = stateStr;
           }
         }
         canvasCtx.restore();
@@ -181,24 +186,48 @@ export default function BasketPoseController({ onPoseState, onSnapshot }: Basket
 
     const startCamera = async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { width: 320, height: 240, facingMode: "user" } 
+        const perf = getPerfProfile();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 320 },
+            height: { ideal: 240 },
+            frameRate: { ideal: 20, max: 24 },
+            facingMode: "user",
+          },
         });
-        
+
         if (!isActive || !videoElement) return;
         videoElement.srcObject = stream;
         await videoElement.play();
 
-        const processFrame = async () => {
+        let lastInferTime = 0;
+        let lastVideoTime = -1;
+        let isProcessing = false;
+
+        const processFrame = async (now: number) => {
           if (!isActive || !videoElement) return;
-          
-          if (videoElement.readyState >= 2) {
-            await pose.send({ image: videoElement });
+
+          if (
+            !isProcessing &&
+            videoElement.readyState >= 2 &&
+            videoElement.currentTime !== lastVideoTime &&
+            now - lastInferTime >= perf.poseIntervalMs
+          ) {
+            isProcessing = true;
+            lastInferTime = now;
+            lastVideoTime = videoElement.currentTime;
+            try {
+              await pose.send({ image: videoElement });
+            } catch {
+              // Ignore transient frame errors on unmount
+            } finally {
+              isProcessing = false;
+            }
           }
           animationFrameId = requestAnimationFrame(processFrame);
         };
-        
-        processFrame();
+
+        animationFrameId = requestAnimationFrame(processFrame);
       } catch (err) {
         console.error("Error accessing camera:", err);
       }
@@ -221,10 +250,10 @@ export default function BasketPoseController({ onPoseState, onSnapshot }: Basket
         pose.close();
       }
     };
-  }, [onPoseState]);
+  }, []);
 
   return (
-    <div className={`fixed bottom-4 right-4 z-50 bg-black/80 p-4 rounded-xl shadow-lg border border-orange-500/50 backdrop-blur-sm transition-all duration-300 ${isExpanded ? "w-96" : "w-72"}`}>
+    <div className={`fixed bottom-4 right-4 z-50 bg-black/92 p-4 rounded-xl shadow-lg border border-orange-500/50 transition-all duration-300 ${isExpanded ? "w-96" : "w-72"}`}>
       <div className="flex justify-between items-center mb-2 px-1">
         <span className="text-white text-sm font-bold">Kamera Pose</span>
         <button 
@@ -254,3 +283,5 @@ export default function BasketPoseController({ onPoseState, onSnapshot }: Basket
     </div>
   );
 }
+
+export default React.memo(BasketPoseControllerComponent);

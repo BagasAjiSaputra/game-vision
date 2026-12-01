@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import React, { useEffect, useRef } from "react";
 import { BasketPoseState } from "./BasketPoseController";
+import { getPerfProfile } from "@/lib/perfConfig";
 
 interface BasketGameProps {
   poseState: BasketPoseState | null;
@@ -13,7 +14,6 @@ interface BasketGameProps {
 
 type ShotStatus = "playing" | "scored" | "missed";
 
-// Ukuran elemen game (px, mengikuti versi DOM sebelumnya)
 const HOOP_W = 160;
 const HOOP_H = 128;
 const BALL_SIZE = 112;
@@ -21,15 +21,15 @@ const HAND_FONT_SIZE = 100;
 const FRAME_MS = 1000 / 60;
 
 /**
- * Basket Shoot — dirender sepenuhnya di <canvas> 2D (seperti Heli/Endless yang memakai canvas WebGL),
- * sehingga screenshot game (captureGameScreenshot) dapat merekam game + skor + waktu,
- * lalu ditambah inset kamera MediaPipe.
+ * Basket Shoot — dirender di <canvas> 2D yang dioptimasi:
+ * - Background statis di-cache ke offscreen canvas (1 blit/frame, tanpa createLinearGradient berulang)
+ * - Emoji tangan di-rasterize sekali ke sprite offscreen
+ * - shadowBlur berat (25px × 5 per frame) diganti bayangan ringan tanpa blur pass
  */
-export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft }: BasketGameProps) {
+function BasketGameComponent({ poseState, onScoreUpdate, onMiss, timeLeft }: BasketGameProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // Props terbaru disimpan di ref agar loop animasi tidak perlu di-restart
   const poseRef = useRef<BasketPoseState | null>(poseState);
   const timeLeftRef = useRef<number | undefined>(timeLeft);
   const onScoreUpdateRef = useRef(onScoreUpdate);
@@ -46,34 +46,79 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) return;
 
-    // --- Assets ---
+    const perf = getPerfProfile();
+    const fontFamily = getComputedStyle(document.body).fontFamily || "sans-serif";
+
+    // Pre-render static background cache
+    const bgCache = document.createElement("canvas");
+    const bgCtx = bgCache.getContext("2d", { alpha: false });
+
+    // Pre-render hand emoji sprite once (avoids 100px emoji text rasterization every frame)
+    const handSprite = document.createElement("canvas");
+    handSprite.width = 140;
+    handSprite.height = 140;
+    const handCtx = handSprite.getContext("2d");
+    if (handCtx) {
+      handCtx.font = `${HAND_FONT_SIZE}px ${fontFamily}`;
+      handCtx.textAlign = "center";
+      handCtx.textBaseline = "middle";
+      handCtx.fillText("✋🏽", 70, 74);
+    }
+
     const courtImg = new Image();
-    courtImg.src = "/assets/basket/court_bg.png";
     const ballImg = new Image();
     ballImg.src = "/assets/basket/ball.png";
 
-    const fontFamily = getComputedStyle(document.body).fontFamily || "sans-serif";
-
-    // --- Ukuran canvas (CSS px) ---
     let width = 0;
     let height = 0;
+    let dpr = 1;
+
+    const rebuildBgCache = () => {
+      if (!bgCtx || width <= 0 || height <= 0) return;
+      bgCache.width = Math.max(1, Math.round(width));
+      bgCache.height = Math.max(1, Math.round(height));
+
+      bgCtx.fillStyle = "#0f172a";
+      bgCtx.fillRect(0, 0, width, height);
+
+      if (courtImg.complete && courtImg.naturalWidth > 0) {
+        const s = Math.max(width / courtImg.naturalWidth, height / courtImg.naturalHeight);
+        const dw = courtImg.naturalWidth * s;
+        const dh = courtImg.naturalHeight * s;
+        bgCtx.drawImage(courtImg, (width - dw) / 2, height - dh, dw, dh);
+      }
+
+      bgCtx.fillStyle = "rgba(0, 0, 0, 0.2)";
+      bgCtx.fillRect(0, 0, width, height);
+
+      const floor = bgCtx.createLinearGradient(0, height, 0, height / 2);
+      floor.addColorStop(0, "rgba(197, 121, 58, 0.8)");
+      floor.addColorStop(1, "rgba(197, 121, 58, 0)");
+      bgCtx.fillStyle = floor;
+      bgCtx.fillRect(0, height / 2, width, height / 2);
+    };
+
+    courtImg.onload = rebuildBgCache;
+    courtImg.src = "/assets/basket/court_bg.png";
+
     const resize = () => {
       const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      dpr = perf.isLowEnd ? 1 : Math.min(window.devicePixelRatio || 1, 1.25);
       width = rect.width;
       height = rect.height;
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      rebuildBgCache();
     };
     resize();
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(container);
 
-    // --- Game state (persen layar) ---
+    // Game state
     let score = 0;
     let status: ShotStatus = "playing";
     let statusAt = 0;
@@ -81,13 +126,12 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
     let hoopX = 50;
     let hoopDirection = 1;
     let hoopSpeed = 0.2;
-
     let aimX = 50;
 
     let isBallThrown = false;
     let hasFiredThisJump = false;
     let throwProgress = 0;
-    let resultAt = 0; // waktu bola mencapai ring (0 = belum)
+    let resultAt = 0;
     const throwStartX = 50;
     const throwStartY = 85;
     let throwTargetX = 50;
@@ -99,7 +143,6 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
     const update = (now: number, step: number) => {
       const pose = poseRef.current;
 
-      // 1. Ring bergerak kiri-kanan
       hoopX += hoopDirection * hoopSpeed * step;
       if (hoopX > 85) {
         hoopX = 85;
@@ -109,14 +152,12 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
         hoopDirection = 1;
       }
 
-      // 2. Aim halus mengikuti pose
       if (pose) {
         const targetAimX = pose.aimX * 100;
         const easing = 1 - Math.pow(0.9, step);
         aimX += (targetAimX - aimX) * easing;
       }
 
-      // 3. Trigger tembakan
       if (pose && pose.isJumping && pose.isShooting && !isBallThrown && !hasFiredThisJump) {
         isBallThrown = true;
         hasFiredThisJump = true;
@@ -129,12 +170,10 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
         hasFiredThisJump = false;
       }
 
-      // 4. Bola
       if (isBallThrown) {
         if (throwProgress < 1) {
           throwProgress = Math.min(1, throwProgress + 0.025 * step);
         } else if (resultAt === 0) {
-          // Bola mencapai ring -> evaluasi
           resultAt = now;
           statusAt = now;
           const distanceToHoop = Math.abs(throwTargetX - hoopX);
@@ -148,7 +187,6 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
             onMissRef.current?.();
           }
         } else if (now - resultAt > 1000) {
-          // Reset bola setelah 1 detik
           isBallThrown = false;
           throwProgress = 0;
           resultAt = 0;
@@ -157,7 +195,6 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       }
     };
 
-    // ---------- Drawing helpers ----------
     const roundRectPath = (x: number, y: number, w: number, h: number, r: number) => {
       ctx.beginPath();
       if (typeof ctx.roundRect === "function") {
@@ -168,27 +205,12 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
     };
 
     const drawBackground = () => {
-      ctx.fillStyle = "#0f172a";
-      ctx.fillRect(0, 0, width, height);
-
-      if (courtImg.complete && courtImg.naturalWidth > 0) {
-        // background-size: cover; background-position: center bottom
-        const s = Math.max(width / courtImg.naturalWidth, height / courtImg.naturalHeight);
-        const dw = courtImg.naturalWidth * s;
-        const dh = courtImg.naturalHeight * s;
-        ctx.drawImage(courtImg, (width - dw) / 2, height - dh, dw, dh);
+      if (bgCache.width > 0 && bgCache.height > 0) {
+        ctx.drawImage(bgCache, 0, 0, width, height);
+      } else {
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(0, 0, width, height);
       }
-
-      // Overlay gelap
-      ctx.fillStyle = "rgba(0, 0, 0, 0.2)";
-      ctx.fillRect(0, 0, width, height);
-
-      // Lantai lapangan
-      const floor = ctx.createLinearGradient(0, height, 0, height / 2);
-      floor.addColorStop(0, "rgba(197, 121, 58, 0.8)");
-      floor.addColorStop(1, "rgba(197, 121, 58, 0)");
-      ctx.fillStyle = floor;
-      ctx.fillRect(0, height / 2, width, height / 2);
     };
 
     const drawHoop = () => {
@@ -197,7 +219,6 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       const left = cx - HOOP_W / 2;
       const top = cy - HOOP_H / 2;
 
-      // Papan
       roundRectPath(left + 2, top + 2, HOOP_W - 4, HOOP_H - 4, 8);
       ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
       ctx.fill();
@@ -205,12 +226,10 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       ctx.strokeStyle = "#d1d5db";
       ctx.stroke();
 
-      // Kotak target merah
       ctx.strokeStyle = "#ef4444";
       ctx.lineWidth = 4;
       ctx.strokeRect(cx - 32 + 2, top + HOOP_H - 20 - 48 + 2, 64 - 4, 48 - 4);
 
-      // Jaring
       const netTop = top + HOOP_H * 0.8;
       ctx.save();
       ctx.strokeStyle = "#d1d5db";
@@ -226,7 +245,6 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       ctx.stroke();
       ctx.restore();
 
-      // Ring
       ctx.beginPath();
       ctx.ellipse(cx, top + HOOP_H - 16, 38, 6, 0, 0, Math.PI * 2);
       ctx.strokeStyle = "#ea580c";
@@ -274,12 +292,15 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       const x = (xPct / 100) * width;
       const y = (yPct / 100) * height;
 
+      // Lightweight soft ellipse shadow (replaces costly shadowBlur = 25)
+      ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+      ctx.beginPath();
+      ctx.ellipse(x, y + size * 0.45, size * 0.36, size * 0.14, 0, 0, Math.PI * 2);
+      ctx.fill();
+
       ctx.save();
       ctx.translate(x, y);
       ctx.rotate(rotation);
-      ctx.shadowColor = "rgba(0, 0, 0, 0.3)";
-      ctx.shadowBlur = 25;
-      ctx.shadowOffsetY = 20;
       if (ballImg.complete && ballImg.naturalWidth > 0) {
         ctx.drawImage(ballImg, -size / 2, -size / 2, size, size);
       } else {
@@ -315,13 +336,7 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
         ctx.translate((xPct / 100) * width, (handY / 100) * height);
         ctx.rotate((angleDeg * Math.PI) / 180);
         ctx.scale(handScale, handScale);
-        ctx.font = `${HAND_FONT_SIZE}px ${fontFamily}`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.shadowColor = "rgba(0, 0, 0, 0.3)";
-        ctx.shadowBlur = 25;
-        ctx.shadowOffsetY = 20;
-        ctx.fillText("✋🏽", 0, 0);
+        ctx.drawImage(handSprite, -70, -70);
         ctx.restore();
       };
 
@@ -335,9 +350,7 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       const isScored = status === "scored";
       const text = isScored ? "GOAL!" : "GAGAL!";
       const color = isScored ? "#4ade80" : "#ef4444";
-      const glow = isScored ? "rgba(74, 222, 128, 0.8)" : "rgba(239, 68, 68, 0.8)";
 
-      // GOAL: animasi memantul, GAGAL: berkedip
       const offsetY = isScored ? -Math.abs(Math.sin((elapsed / 1000) * Math.PI)) * 25 : 0;
       const alpha = isScored ? 1 : 0.6 + 0.4 * Math.abs(Math.cos((elapsed / 1000) * Math.PI));
 
@@ -346,10 +359,12 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       ctx.font = `900 60px ${fontFamily}`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.shadowColor = glow;
-      ctx.shadowBlur = 15;
+      const tx = width / 2;
+      const ty = height * 0.25 + 30 + offsetY;
+      ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.fillText(text, tx + 3, ty + 4);
       ctx.fillStyle = color;
-      ctx.fillText(text, width / 2, height * 0.25 + 30 + offsetY);
+      ctx.fillText(text, tx, ty);
       ctx.restore();
     };
 
@@ -357,25 +372,22 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
       const boxW = 150;
       const boxH = 104;
 
-      ctx.save();
-      roundRectPath(x, y, boxW, boxH, 24);
-      ctx.fillStyle = "rgba(28, 30, 28, 0.9)";
-      ctx.shadowColor = "rgba(0, 0, 0, 0.4)";
-      ctx.shadowBlur = 24;
-      ctx.shadowOffsetY = 8;
+      // Crisp offset drop shadow without slow shadowBlur
+      roundRectPath(x, y + 5, boxW, boxH, 24);
+      ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
       ctx.fill();
-      ctx.restore();
+
+      roundRectPath(x, y, boxW, boxH, 24);
+      ctx.fillStyle = "rgba(28, 30, 28, 0.92)";
+      ctx.fill();
 
       roundRectPath(x + 0.5, y + 0.5, boxW - 1, boxH - 1, 24);
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
       ctx.lineWidth = 1;
       ctx.stroke();
 
       ctx.save();
       ctx.font = `700 15px ${fontFamily}`;
-      if ("letterSpacing" in ctx) {
-        (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = "2px";
-      }
       ctx.textBaseline = "middle";
       ctx.textAlign = "center";
       const labelWidth = ctx.measureText(label).width;
@@ -394,12 +406,8 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
 
       ctx.fillStyle = "#9ca3af";
       ctx.fillText(label, labelX, y + 26);
-      ctx.restore();
 
-      ctx.save();
       ctx.font = `900 46px ${fontFamily}`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
       ctx.fillStyle = "#ffffff";
       ctx.fillText(value, x + boxW / 2, y + 68);
       ctx.restore();
@@ -428,7 +436,7 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
     };
 
     const loop = (now: number) => {
-      const step = Math.min(4, (now - lastTime) / FRAME_MS); // dinormalisasi ke 60fps
+      const step = Math.min(4, (now - lastTime) / FRAME_MS);
       lastTime = now;
       update(now, step);
       render(now);
@@ -448,3 +456,5 @@ export default function BasketGame({ poseState, onScoreUpdate, onMiss, timeLeft 
     </div>
   );
 }
+
+export default React.memo(BasketGameComponent);

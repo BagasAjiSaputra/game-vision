@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import BasketPoseController, { BasketPoseState } from "@/components/BasketPoseController";
 import BasketGame from "@/components/BasketGame";
 import Link from "next/link";
@@ -47,7 +47,6 @@ export default function BasketShootPage() {
   const [isMuted, setIsMuted] = useState(false);
   const [gameOverReason, setGameOverReason] = useState("");
   const [randomSeed, setRandomSeed] = useState("");
-  const [playerSnapshot, setPlayerSnapshot] = useState<string>("");
   const [showReportModal, setShowReportModal] = useState<boolean>(false);
   
 
@@ -220,6 +219,21 @@ export default function BasketShootPage() {
     }
   }, [isPlaying, isGameActive, isGameOver, timeLeft]);
 
+  const handleScoreUpdate = useCallback((s: number) => {
+    setScore(s);
+    scoreRef.current = s;
+  }, []);
+
+  const effectivePoseState = useMemo(
+    () =>
+      !poseState
+        ? null
+        : isGameActive && !isFrozen
+          ? poseState
+          : ({ ...poseState, isShooting: false, isJumping: false } as BasketPoseState),
+    [isGameActive, isFrozen, poseState]
+  );
+
   return (
     <main className={`flex min-h-screen flex-col font-sans transition-colors duration-300 ${isLightMode ? 'bg-slate-50 text-slate-900' : 'bg-[#0a0d0c] text-white'}  overflow-hidden relative font-sans`}>
       
@@ -228,7 +242,7 @@ export default function BasketShootPage() {
         <div className="absolute top-0 left-0 w-full p-4 z-30 flex flex-col gap-2 pointer-events-none">
           <div className="flex justify-end items-center w-full max-w-7xl mx-auto">
             {/* Score & Waktu digambar langsung di canvas BasketGame agar ikut terekam screenshot */}
-            <div className="bg-[#1c1e1c]/90 backdrop-blur-md px-4 py-2 rounded-full border border-white/5 text-xs text-gray-400 shadow-lg flex items-center gap-4 pointer-events-auto h-[52px]">
+            <div className="bg-[#1c1e1c]/95 px-4 py-2 rounded-full border border-white/10 text-xs text-gray-400 shadow-lg flex items-center gap-4 pointer-events-auto h-[52px]">
               <div className="hidden sm:block">
                 BEST: <span className="font-bold text-white text-sm">{Math.max(leaderboard[0]?.score || 0, score)}</span>
               </div>
@@ -522,14 +536,11 @@ export default function BasketShootPage() {
           <div className="absolute inset-0 w-full h-full">
             <BasketGame
               timeLeft={timeLeft}
-              poseState={!poseState ? null : ((isGameActive && !isFrozen) ? poseState : { ...poseState, isShooting: false, isJumping: false } as BasketPoseState)}
-              onScoreUpdate={(score) => {
-                setScore(score);
-                scoreRef.current = score;
-              }}
+              poseState={effectivePoseState}
+              onScoreUpdate={handleScoreUpdate}
             />
           </div>
-          <BasketPoseController onPoseState={setPoseState} onSnapshot={setPlayerSnapshot} />
+          <BasketPoseController onPoseState={setPoseState} />
         </>
       )}
       

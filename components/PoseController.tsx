@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { getPerfProfile } from "@/lib/perfConfig";
 
 export type PoseState = {
   lane: number;
@@ -14,11 +15,18 @@ interface PoseControllerProps {
   onSnapshot?: (snapshot: string) => void;
 }
 
-export default function PoseController({ onPoseState, onSnapshot }: PoseControllerProps) {
+function PoseControllerComponent({ onPoseState, onSnapshot }: PoseControllerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [isExpanded, setIsExpanded] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const onPoseStateRef = useRef(onPoseState);
+  const onSnapshotRef = useRef(onSnapshot);
+  useEffect(() => {
+    onPoseStateRef.current = onPoseState;
+    onSnapshotRef.current = onSnapshot;
+  }, [onPoseState, onSnapshot]);
   
   // Ref states
   const prevLandmarksRef = useRef<any>(null);
@@ -58,7 +66,7 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
       }
 
       if (changed) {
-        onPoseState({
+        onPoseStateRef.current({
           lane: kbStateRef.current.lane,
           isWalking: true,
           isJumping: kbStateRef.current.isJumping,
@@ -69,7 +77,7 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onPoseState]);
+  }, []);
   
   useEffect(() => {
     const videoElement = videoRef.current;
@@ -251,13 +259,8 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
           const stateStr = `${lane},${isWalking},${isJumping},${isSliding}`;
           if (stateStr !== lastEmittedStateRef.current) {
             kbStateRef.current.lane = lane;
-            onPoseState({ lane, isWalking, isJumping, isSliding });
+            onPoseStateRef.current({ lane, isWalking, isJumping, isSliding });
             lastEmittedStateRef.current = stateStr;
-          }
-
-          // Periodic snapshot capture when walking/jumping/sliding
-          if (onSnapshot && (isWalking || isJumping || isSliding) && Math.random() < 0.1) {
-            onSnapshot(canvasElement.toDataURL("image/png"));
           }
 
           // Un-mirror canvas context for text rendering so text is readable
@@ -265,18 +268,18 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
           canvasCtx.save();
           
           // Draw Status Badge Overlay on Camera
-          canvasCtx.fillStyle = "rgba(0, 0, 0, 0.65)";
-          canvasCtx.fillRect(8, 8, 140, 60);
+          canvasCtx.fillStyle = "rgba(0, 0, 0, 0.7)";
+          canvasCtx.fillRect(6, 6, 118, 42);
           canvasCtx.strokeStyle = "#3b82f6";
           canvasCtx.lineWidth = 1;
-          canvasCtx.strokeRect(8, 8, 140, 60);
+          canvasCtx.strokeRect(6, 6, 118, 42);
 
           canvasCtx.fillStyle = "#ffffff";
-          canvasCtx.font = "bold 11px sans-serif";
-          canvasCtx.fillText(`JALUR: ${lane === -1 ? "KIRI" : lane === 1 ? "KANAN" : "TENGAH"}`, 14, 24);
+          canvasCtx.font = "bold 10px sans-serif";
+          canvasCtx.fillText(`JALUR: ${lane === -1 ? "KIRI" : lane === 1 ? "KANAN" : "TENGAH"}`, 11, 21);
 
           canvasCtx.fillStyle = isJumping ? "#38bdf8" : isSliding ? "#f43f5e" : "#a3e635";
-          canvasCtx.fillText(`AKSI: ${isJumping ? "JUMP!" : isSliding ? "SLIDE!" : isWalking ? "RUN" : "DIAM"}`, 14, 44);
+          canvasCtx.fillText(`AKSI: ${isJumping ? "JUMP!" : isSliding ? "SLIDE!" : isWalking ? "RUN" : "DIAM"}`, 11, 38);
         }
 
         canvasCtx.restore();
@@ -285,24 +288,48 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
 
     const startCamera = async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { width: 640, height: 480, facingMode: "user" } 
+        const perf = getPerfProfile();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 320 },
+            height: { ideal: 240 },
+            frameRate: { ideal: 20, max: 24 },
+            facingMode: "user",
+          },
         });
-        
+
         if (!isActive || !videoElement) return;
         videoElement.srcObject = stream;
         await videoElement.play();
 
-        const processFrame = async () => {
+        let lastInferTime = 0;
+        let lastVideoTime = -1;
+        let isProcessing = false;
+
+        const processFrame = async (now: number) => {
           if (!isActive || !videoElement) return;
-          
-          if (videoElement.readyState >= 2) {
-            await pose.send({ image: videoElement });
+
+          if (
+            !isProcessing &&
+            videoElement.readyState >= 2 &&
+            videoElement.currentTime !== lastVideoTime &&
+            now - lastInferTime >= perf.poseIntervalMs
+          ) {
+            isProcessing = true;
+            lastInferTime = now;
+            lastVideoTime = videoElement.currentTime;
+            try {
+              await pose.send({ image: videoElement });
+            } catch {
+              // Ignore transient frame errors on unmount
+            } finally {
+              isProcessing = false;
+            }
           }
           animationFrameId = requestAnimationFrame(processFrame);
         };
-        
-        processFrame();
+
+        animationFrameId = requestAnimationFrame(processFrame);
       } catch (err) {
         console.error("Error accessing camera:", err);
       }
@@ -325,10 +352,10 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
         pose.close();
       }
     };
-  }, [onPoseState]);
+  }, []);
 
   return (
-    <div className={`fixed z-50 bg-black/90 p-3 rounded-xl shadow-2xl border border-blue-500/30 backdrop-blur-md transition-all duration-300 ${isFullscreen ? "inset-4 flex flex-col" : `bottom-4 right-4 ${isExpanded ? "w-96" : "w-72"}`}`}>
+    <div className={`fixed z-50 bg-black/92 p-3 rounded-xl shadow-2xl border border-blue-500/40 transition-all duration-300 ${isFullscreen ? "inset-4 flex flex-col" : `bottom-4 right-4 ${isExpanded ? "w-96" : "w-72"}`}`}>
       <div className="flex justify-between items-center mb-2 px-1">
         <span className="text-white text-sm font-bold">Kamera Pose</span>
         <div className="flex gap-2">
@@ -356,8 +383,8 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
         <canvas
           ref={canvasRef}
           className="absolute top-0 left-0 w-full h-full object-contain rounded-md"
-          width="640"
-          height="480"
+          width="320"
+          height="240"
         ></canvas>
       </div>
       <p className={`text-gray-300 text-sm sm:text-base text-center mt-3 font-mono font-bold leading-tight ${isFullscreen ? "text-lg" : ""}`}>
@@ -369,4 +396,6 @@ export default function PoseController({ onPoseState, onSnapshot }: PoseControll
     </div>
   );
 }
+
+export default React.memo(PoseControllerComponent);
 

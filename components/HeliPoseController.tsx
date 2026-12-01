@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { getPerfProfile } from "@/lib/perfConfig";
 
 export type HeliPoseState = {
   lane: number;
@@ -12,10 +13,15 @@ interface HeliPoseControllerProps {
   onSnapshot?: (snapshot: string) => void;
 }
 
-export default function HeliPoseController({ onPoseState, onSnapshot }: HeliPoseControllerProps) {
+function HeliPoseControllerComponent({ onPoseState }: HeliPoseControllerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [isExpanded, setIsExpanded] = useState(false);
+
+  const onPoseStateRef = useRef(onPoseState);
+  useEffect(() => {
+    onPoseStateRef.current = onPoseState;
+  }, [onPoseState]);
   
   const lastEmittedStateRef = useRef<string>("");
   const kbStateRef = useRef<{ lane: number; isFlying: boolean }>({ lane: 0, isFlying: false });
@@ -36,14 +42,14 @@ export default function HeliPoseController({ onPoseState, onSnapshot }: HeliPose
       }
 
       if (changed) {
-        onPoseState({ lane: kbStateRef.current.lane, isFlying: kbStateRef.current.isFlying });
+        onPoseStateRef.current({ lane: kbStateRef.current.lane, isFlying: kbStateRef.current.isFlying });
       }
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (e.key === "ArrowUp" || e.key === "w" || e.key === "W" || e.key === " ") {
         kbStateRef.current.isFlying = false;
-        onPoseState({ lane: kbStateRef.current.lane, isFlying: false });
+        onPoseStateRef.current({ lane: kbStateRef.current.lane, isFlying: false });
       }
     };
 
@@ -53,7 +59,7 @@ export default function HeliPoseController({ onPoseState, onSnapshot }: HeliPose
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
     };
-  }, [onPoseState]);
+  }, []);
   
   useEffect(() => {
     const videoElement = videoRef.current;
@@ -206,13 +212,8 @@ export default function HeliPoseController({ onPoseState, onSnapshot }: HeliPose
 
           const stateStr = `${lane},${isFlying}`;
           if (stateStr !== lastEmittedStateRef.current) {
-             onPoseState({ lane, isFlying });
-             lastEmittedStateRef.current = stateStr;
-          }
-
-          // Periodic snapshot capture when player is active
-          if (onSnapshot && isFlying && Math.random() < 0.1) {
-            onSnapshot(canvasElement.toDataURL("image/png"));
+            onPoseStateRef.current({ lane, isFlying });
+            lastEmittedStateRef.current = stateStr;
           }
         }
         canvasCtx.restore();
@@ -221,24 +222,47 @@ export default function HeliPoseController({ onPoseState, onSnapshot }: HeliPose
 
     const startCamera = async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { width: 320, height: 240 } // Removed facingMode so external cameras work
+        const perf = getPerfProfile();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 320 },
+            height: { ideal: 240 },
+            frameRate: { ideal: 20, max: 24 },
+          },
         });
-        
+
         if (!isActive || !videoElement) return;
         videoElement.srcObject = stream;
         await videoElement.play();
 
-        const processFrame = async () => {
+        let lastInferTime = 0;
+        let lastVideoTime = -1;
+        let isProcessing = false;
+
+        const processFrame = async (now: number) => {
           if (!isActive || !videoElement) return;
-          
-          if (videoElement.readyState >= 2) {
-            await pose.send({ image: videoElement });
+
+          if (
+            !isProcessing &&
+            videoElement.readyState >= 2 &&
+            videoElement.currentTime !== lastVideoTime &&
+            now - lastInferTime >= perf.poseIntervalMs
+          ) {
+            isProcessing = true;
+            lastInferTime = now;
+            lastVideoTime = videoElement.currentTime;
+            try {
+              await pose.send({ image: videoElement });
+            } catch {
+              // Ignore transient frame errors on unmount
+            } finally {
+              isProcessing = false;
+            }
           }
           animationFrameId = requestAnimationFrame(processFrame);
         };
-        
-        processFrame();
+
+        animationFrameId = requestAnimationFrame(processFrame);
       } catch (err) {
         console.error("Error accessing camera:", err);
       }
@@ -261,10 +285,10 @@ export default function HeliPoseController({ onPoseState, onSnapshot }: HeliPose
         pose.close();
       }
     };
-  }, [onPoseState]);
+  }, []);
 
   return (
-    <div className={`fixed bottom-4 right-4 z-50 bg-black/80 p-4 rounded-xl shadow-lg border border-blue-500/50 backdrop-blur-sm transition-all duration-300 ${isExpanded ? "w-96" : "w-72"}`}>
+    <div className={`fixed bottom-4 right-4 z-50 bg-black/92 p-4 rounded-xl shadow-lg border border-blue-500/50 transition-all duration-300 ${isExpanded ? "w-96" : "w-72"}`}>
       <div className="flex justify-between items-center mb-2 px-1">
         <span className="text-white text-sm font-bold">Kamera Pose</span>
         <button 
@@ -294,3 +318,5 @@ export default function HeliPoseController({ onPoseState, onSnapshot }: HeliPose
     </div>
   );
 }
+
+export default React.memo(HeliPoseControllerComponent);
